@@ -136,9 +136,41 @@ function wheelZoomPlugin() {
                     }
                 });
 
-                // wheel scroll zoom
+                // wheel scroll zoom, horizontal wheel scrolls the trace sideways
                 over.addEventListener("wheel", e => {
                     e.preventDefault();
+
+                    let oxRange = u.scales.x.max - u.scales.x.min;
+                    // `rect` above is captured once when the plugin is ready, so it
+                    // is stale after a window resize. Measure now.
+                    let liveRect = over.getBoundingClientRect();
+
+                    // Horizontal wheel (or shift+wheel) pans instead of zooming.
+                    //
+                    // This must be handled before the zoom below. A mouse with a
+                    // horizontal scroll wheel sends deltaY === 0, so `e.deltaY < 0`
+                    // is false and every horizontal tick took the zoom-out branch.
+                    // Nothing bounds nxRange, so the chart zoomed out indefinitely.
+                    let dx = e.shiftKey ? (e.deltaY || e.deltaX) : e.deltaX;
+                    if (Math.abs(dx) > Math.abs(e.shiftKey ? 0 : e.deltaY)) {
+                        if (!dx) return;
+                        isAutoScrolling = false;
+                        let shift = dx / liveRect.width * oxRange;
+                        let pxMin = u.scales.x.min + shift;
+                        let pxMax = u.scales.x.max + shift;
+                        u.batch(() => {
+                            u.setScale("x", { min: pxMin, max: pxMax });
+                        });
+                        // Snapped back to the live edge? Resume following.
+                        if (data[0].length > 0 && pxMax >= data[0][data[0].length - 1]) {
+                            isAutoScrolling = true;
+                        }
+                        return;
+                    }
+
+                    // No vertical component means there is nothing to zoom.
+                    if (!e.deltaY) return;
+
                     isAutoScrolling = false; // Disable auto-scroll on zoom
 
                     let { left, top } = u.cursor;
@@ -146,7 +178,6 @@ function wheelZoomPlugin() {
                     let btmPct = 1 - top / rect.height;
                     let xVal = u.posToVal(left, "x");
                     let yVal = u.posToVal(top, "y_v");
-                    let oxRange = u.scales.x.max - u.scales.x.min;
                     let oyRange = u.scales.y_v.max - u.scales.y_v.min;
 
                     let nxRange = e.deltaY < 0 ? oxRange * factor : oxRange / factor;
@@ -264,9 +295,19 @@ function markerClickPlugin() {
                     if (timeVal == null || isNaN(timeVal)) return;
 
                     // Check if we clicked near an existing marker
-                    // Define a tolerance in pixels (e.g., 10px) converted to time
+                    // Define a tolerance in pixels (e.g., 10px) converted to time.
+                    //
+                    // Derive it from the scale rather than differencing posToVal:
+                    // when the plot area is degenerate (zero width, which happens
+                    // if the chart is laid out before it has a size) that
+                    // difference comes out negative, and every `<= timeTolerance`
+                    // test then fails silently, so clicking an existing marker
+                    // creates a duplicate instead of editing it.
                     let pxTolerance = 10;
-                    let timeTolerance = u.posToVal(left + pxTolerance, 'x') - timeVal;
+                    let xRange = u.scales.x.max - u.scales.x.min;
+                    let timeTolerance = rect.width > 0
+                        ? Math.abs(pxTolerance / rect.width * xRange)
+                        : 0;
 
                     let foundMarker = null;
                     for (let m of markers) {
