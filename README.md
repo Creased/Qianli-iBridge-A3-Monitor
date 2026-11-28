@@ -5,12 +5,12 @@ A reverse-engineered Python client, graphical desktop application, and web-based
 ## Overview
 The Qianli iBridge A3 lacks native PC connectivity out of the box. This project reverse-engineers the serial protocol over USB to enable real-time tracking, logging, and visualization of voltage and current data.
 
-### 1. Web Monitor (WebUSB)
-The quickest way to get started. A lightweight, zero-installation web interface available directly in the browser via WebUSB.
+### 1. Web Monitor (Web Serial)
+The quickest way to get started. A lightweight web interface that connects to the tester through Web Serial.
 
 **[Launch the Web Monitor](https://creased.github.io/Qianli-iBridge-A3-Monitor/web/)**
 
-*Note: Requires a WebUSB-compatible browser such as Google Chrome, Microsoft Edge, or Opera.*
+*Note: Requires a browser with Web Serial support.*
 
 ![Web Monitor Demo](demo_web.png)
 
@@ -29,8 +29,10 @@ A simple, reusable `QianliClient` class that allows developers to integrate real
 1. Ensure Python 3.x is installed.
 2. Install the required dependencies:
    ```bash
-   pip install pyserial tk
+   pip install pyserial
    ```
+
+The desktop GUI also needs Tkinter available in the Python installation.
 
 ## Usage
 
@@ -51,6 +53,28 @@ if client.connect():
     client.enable_stream()
     voltage, current, time = client.get_latest_reading()
     print(f"Voltage: {voltage} V, Current: {current} A")
+```
+
+## Custom firmware
+
+The stock 8-byte voltage/current stream remains the default. To use the
+additional measurements, choose **Detect Custom** in the web monitor, then
+**Start extended stream** for continuous readings. In the desktop monitor,
+choose **Detect Custom Firmware** to switch streams automatically. The tools
+send the extension probe only when requested.
+A `CFW1` reply enables the custom controls; a stock tester continues with
+its original stream.
+
+The custom firmware adds a 26-byte reading with measured power, CC1, D-,
+D+, CC2 and status flags. The web monitor also provides settings, diode
+tests, page selection and a beep control. The Python client exposes the
+same commands through its `QianliClient` methods.
+
+The command-line client can query the extension without starting a stream:
+
+```bash
+python QianliClient.py COM5 custom-info
+python QianliClient.py COM5 custom-read
 ```
 
 ---
@@ -88,3 +112,32 @@ When enabled, the device responds to `Model 04 Cmd 05` with an 8-byte payload.
 | 4      | **Voltage** | `uint32_be` | 4    | `Value / 1000.0` = **Volts**   |
 
 *Note: All data values in the payload are Big Endian.*
+
+### Custom firmware extension
+
+Custom firmware uses model `02`. Its data replies have `Param 2 = 00`;
+status replies have `Param 2 = 01` and a one-byte `Y` or `N` payload.
+
+| Command | Purpose |
+| --- | --- |
+| `02/01` | Identify custom firmware and report capabilities |
+| `02/02` | Read one extended measurement |
+| `02/03` | Start or stop the extended stream; samples arrive as `02/05` |
+| `02/04` | Get or set fast sampling and sound |
+| `02/06` | Run or inspect Type-C and Lightning diode tests |
+| `02/07` | Select a tester page or beep |
+
+The 26-byte extended measurement uses big-endian multi-byte fields:
+
+| Bytes | Field | Conversion |
+| --- | --- | --- |
+| 0-3 | VBUS | millivolts / 1000 = volts |
+| 4-7 | IBUS | 0.1 mA units / 10000 = amperes |
+| 8-11 | Power | milliwatts / 1000 = watts |
+| 12-19 | CC1, D-, D+, CC2 | four 16-bit millivolt values |
+| 20 | Flags | bit field described below |
+| 21 | Detected | 0 none, 1 Type-C, 2 Lightning |
+| 22-25 | Uptime | milliseconds |
+
+Flag bits are `0x01` valid VBUS, `0x02` valid line voltages, `0x04` fast
+sampling, `0x08` sound on, `0x10` diode mode and `0x20` test running.

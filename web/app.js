@@ -1,3 +1,133 @@
+// Wire helpers shared by the page and the fixture tests.
+const CustomProtocol = (() => {
+    const typecPins = [
+        ['A11', 'RX2+'], ['A10', 'RX2-'], ['A08', 'SBU1'], ['A07', 'D-'],
+        ['A06', 'D+'], ['B02', 'TX2+'], ['B03', 'TX2-'], ['A03', 'TX1-'],
+        ['A02', 'TX1+'], ['B11', 'RX1+'], ['B10', 'RX1-'], ['B06', 'D+'],
+        ['B07', 'D-'], ['B08', 'SBU2'], ['A05', 'CC1'], ['B05', 'CC2'],
+        ['A04/A09/B04/B09', 'VBUS'],
+    ];
+    const lightningPins = [
+        ['7', 'L1N'], ['6', 'L1P'], ['5', 'PWR'], ['4', 'ID0'],
+        ['3', 'L0N'], ['2', 'L0P'], ['8', 'ID1'],
+    ];
+    const kinds = ['None', 'Type-C', 'Lightning'];
+    const states = ['Idle', 'Running', 'Done', 'Aborted'];
+    const verdicts = ['OK', 'Open', 'Short', 'Open (bad)', 'Low (bad)'];
+    const capabilities = [
+        [1, 'lines'], [2, 'diode'], [4, 'settings'], [8, 'ui'],
+        [16, 'system'], [32, 'update'], [64, 'boot-entry'], [128, 'sram-load'],
+    ];
+
+    function buildPacket(model, cmd, payload = [0], p1 = 0, p2 = 0) {
+        const bytes = Uint8Array.from(payload);
+        if (bytes.length < 1 || bytes.length > 1280) {
+            throw new RangeError('Packet payload must contain 1 to 1280 bytes');
+        }
+        const packet = new Uint8Array(8 + bytes.length);
+        packet.set([0xDA, bytes.length & 0xFF, bytes.length >> 8,
+            model, cmd, p1, p2, bytes.reduce((a, b) => a ^ b, 0)]);
+        packet.set(bytes, 8);
+        return packet;
+    }
+
+    function consumeFrames(input) {
+        let buffer = input;
+        const frames = [];
+        while (buffer.length >= 8) {
+            if (buffer[0] !== 0xDA) {
+                buffer = buffer.slice(1);
+                continue;
+            }
+            const length = buffer[1] | (buffer[2] << 8);
+            if (length > 1280) {
+                buffer = buffer.slice(1);
+                continue;
+            }
+            if (buffer.length < 8 + length) break;
+            const payload = buffer.slice(8, 8 + length);
+            if (payload.reduce((a, b) => a ^ b, 0) !== buffer[7]) {
+                buffer = buffer.slice(1);
+                continue;
+            }
+            frames.push({
+                model: buffer[3], cmd: buffer[4], p1: buffer[5], p2: buffer[6], payload,
+            });
+            buffer = buffer.slice(8 + length);
+        }
+        return { frames, rest: buffer };
+    }
+
+    function decodeInfo(payload) {
+        if (payload.length !== 40 || String.fromCharCode(...payload.slice(0, 4)) !== 'CFW1') {
+            return null;
+        }
+        const identity = String.fromCharCode(...payload.slice(8, 40)).split('\0', 1)[0];
+        return {
+            protocol: payload[4],
+            capabilities: payload[5],
+            capabilityNames: capabilities.filter(([bit]) => payload[5] & bit).map(([, name]) => name),
+            identity,
+        };
+    }
+
+    function decodeReading(payload) {
+        if (payload.length !== 26) return null;
+        const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+        const flags = payload[20];
+        return {
+            vbusV: view.getUint32(0, false) / 1000,
+            ibusA: view.getUint32(4, false) / 10000,
+            powerW: view.getUint32(8, false) / 1000,
+            cc1V: view.getUint16(12, false) / 1000,
+            dmV: view.getUint16(14, false) / 1000,
+            dpV: view.getUint16(16, false) / 1000,
+            cc2V: view.getUint16(18, false) / 1000,
+            vbusValid: !!(flags & 1),
+            linesValid: !!(flags & 2),
+            fastSampling: !!(flags & 4),
+            sound: !!(flags & 8),
+            diodeMode: !!(flags & 16),
+            testRunning: !!(flags & 32),
+            detected: kinds[payload[21]] || 'Unknown',
+            uptimeMs: view.getUint32(22, false),
+        };
+    }
+
+    function decodeDiode(payload) {
+        if (payload.length < 5 || payload[4] > 17 ||
+            (payload[1] === 2 && payload[4] > 7) ||
+            payload.length !== 5 + 3 * payload[4]) {
+            return null;
+        }
+        const state = payload[0], kind = payload[1];
+        const names = kind === 1 ? typecPins : kind === 2 ? lightningPins : [];
+        const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+        const pins = [];
+        for (let i = 0; i < payload[4]; i++) {
+            const verdict = payload[7 + 3 * i];
+            const [pin, signal] = names[i] || [String(i), 'Unknown'];
+            pins.push({
+                pin, signal, voltageV: view.getUint16(5 + 3 * i, false) / 1000,
+                verdict: verdicts[verdict] || 'Unknown', good: verdict < 2,
+                overLimit: verdict === 1 || verdict === 3,
+            });
+        }
+        return {
+            state: states[state] || 'Unknown',
+            kind: kinds[kind] || 'Unknown',
+            detected: kinds[payload[2]] || 'Unknown',
+            portMode: payload[3] === 1 ? 'Diode' : 'Power',
+            pins,
+        };
+    }
+
+    return Object.freeze({ buildPacket, consumeFrames, decodeInfo, decodeReading, decodeDiode });
+})();
+
+if (typeof module !== 'undefined' && module.exports) module.exports = CustomProtocol;
+
+if (typeof document !== 'undefined') {
 // UI Elements
 const connectBtn = document.getElementById('connect-btn');
 const pauseBtn = document.getElementById('pause-btn');
@@ -42,6 +172,190 @@ let reader = null;
 let keepReading = false;
 let isPaused = false;
 let firstPacketReceived = false;
+let sendTail = Promise.resolve();
+
+const customProbeBtn = document.getElementById('custom-probe-btn');
+const customPanel = document.getElementById('custom-panel');
+const customInfoEl = document.getElementById('custom-info');
+const customFeedbackEl = document.getElementById('custom-feedback');
+const extendedStreamBtn = document.getElementById('ext-stream-btn');
+const diodeResultsEl = document.getElementById('diode-results');
+let customInfo = null;
+let probeTimer = null;
+let diodeTimer = null;
+let extendedStreamOn = false;
+let extendedStreamWanted = false;
+let extendedStreamReplies = [];
+
+function customFeedback(message) {
+    customFeedbackEl.textContent = message;
+}
+
+function customControlsEnabled(enabled) {
+    const controls = {
+        1: ['ext-refresh-btn', 'ext-stream-btn'],
+        2: ['ext-diode-typec', 'ext-diode-lightning', 'ext-diode-results', 'ext-diode-abort', 'ext-power-mode', 'ext-detect-mode'],
+        4: ['ext-fast', 'ext-sound', 'ext-settings-save'],
+        8: ['ext-page', 'ext-page-go', 'ext-beep'],
+    };
+    for (const [bit, ids] of Object.entries(controls)) {
+        for (const id of ids) {
+            document.getElementById(id).disabled = !enabled || !(customInfo.capabilities & Number(bit));
+        }
+    }
+}
+
+function clearCustomState() {
+    clearTimeout(probeTimer);
+    clearInterval(diodeTimer);
+    probeTimer = null;
+    diodeTimer = null;
+    customInfo = null;
+    extendedStreamOn = false;
+    extendedStreamWanted = false;
+    extendedStreamReplies = [];
+    extendedStreamBtn.textContent = 'Start extended stream';
+    extendedStreamBtn.disabled = true;
+    customPanel.hidden = true;
+    customPanel.open = false;
+    customProbeBtn.textContent = 'Detect Custom';
+    customProbeBtn.disabled = !port;
+    diodeResultsEl.replaceChildren();
+    customFeedback('');
+    for (const id of ['ext-vbus', 'ext-ibus', 'ext-power', 'ext-cc1', 'ext-dm',
+        'ext-dp', 'ext-cc2', 'ext-detected', 'ext-mode']) {
+        document.getElementById(id).textContent = '--';
+    }
+    document.getElementById('ext-fast').checked = false;
+    document.getElementById('ext-sound').checked = false;
+}
+
+function setExtendedStreamButton() {
+    if (extendedStreamReplies.length) {
+        extendedStreamBtn.disabled = true;
+        extendedStreamBtn.textContent = extendedStreamWanted ? 'Starting extended stream...' : 'Stopping extended stream...';
+    } else {
+        extendedStreamBtn.disabled = !customInfo || !(customInfo.capabilities & 1);
+        extendedStreamBtn.textContent = extendedStreamOn ? 'Stop extended stream' : 'Start extended stream';
+    }
+}
+
+async function setExtendedStream(enabled) {
+    extendedStreamWanted = enabled;
+    extendedStreamReplies.push(enabled);
+    setExtendedStreamButton();
+    try {
+        await sendPacket(0x02, 0x03, enabled ? [1, 0, 200] : [0]);
+    } catch (error) {
+        extendedStreamReplies = [];
+        extendedStreamWanted = extendedStreamOn;
+        setExtendedStreamButton();
+        throw error;
+    }
+}
+
+function updateExtendedReading(reading) {
+    const value = (id, text) => { document.getElementById(id).textContent = text; };
+    value('ext-vbus', reading.vbusValid ? `${reading.vbusV.toFixed(3)} V` : '--');
+    value('ext-ibus', reading.vbusValid ? `${reading.ibusA.toFixed(4)} A` : '--');
+    value('ext-power', reading.vbusValid ? `${reading.powerW.toFixed(3)} W` : '--');
+    for (const [id, volts] of [['ext-cc1', reading.cc1V], ['ext-dm', reading.dmV],
+        ['ext-dp', reading.dpV], ['ext-cc2', reading.cc2V]]) {
+        value(id, reading.linesValid ? `${volts.toFixed(3)} V` : '--');
+    }
+    value('ext-detected', reading.detected);
+    value('ext-mode', `${reading.diodeMode ? 'Diode' : 'Power'}${reading.testRunning ? ' / Testing' : ''}`);
+}
+
+function updateDiodeResults(result) {
+    diodeResultsEl.replaceChildren();
+    const title = document.createElement('p');
+    title.textContent = `${result.kind} diode test: ${result.state}. Port: ${result.portMode}. Detected: ${result.detected}.`;
+    diodeResultsEl.append(title);
+    if (result.pins.length) {
+        const table = document.createElement('table');
+        const head = document.createElement('tr');
+        for (const label of ['Pin', 'Signal', 'Voltage', 'Verdict']) {
+            const cell = document.createElement('th');
+            cell.textContent = label;
+            head.append(cell);
+        }
+        table.append(head);
+        for (const pin of result.pins) {
+            const row = document.createElement('tr');
+            for (const cellText of [pin.pin, pin.signal,
+                pin.overLimit ? 'OL' : `${pin.voltageV.toFixed(3)} V`, pin.verdict]) {
+                const cell = document.createElement('td');
+                cell.textContent = cellText;
+                row.append(cell);
+            }
+            row.lastChild.className = pin.good ? 'good' : 'bad';
+            table.append(row);
+        }
+        diodeResultsEl.append(table);
+    }
+    if (result.state !== 'Running') {
+        clearInterval(diodeTimer);
+        diodeTimer = null;
+    }
+}
+
+function startDiodePolling() {
+    clearInterval(diodeTimer);
+    diodeTimer = setInterval(() => {
+        if (port && customInfo) sendPacket(0x02, 0x06, [0], 0);
+    }, 500);
+}
+
+customProbeBtn.addEventListener('click', async () => {
+    if (!port) return;
+    clearCustomState();
+    customProbeBtn.disabled = true;
+    customProbeBtn.textContent = 'Probing...';
+    probeTimer = setTimeout(() => {
+        if (!customInfo) {
+            customProbeBtn.disabled = false;
+            customProbeBtn.textContent = 'Detect Custom';
+            statusText.textContent = 'Connected (stock mode)';
+        }
+    }, 1500);
+    try {
+        await sendPacket(0x02, 0x01, [0]);
+    } catch (error) {
+        clearTimeout(probeTimer);
+        customProbeBtn.disabled = false;
+        customProbeBtn.textContent = 'Detect Custom';
+        statusText.textContent = 'Custom probe failed';
+        console.error('Custom probe failed:', error);
+    }
+});
+
+document.getElementById('ext-refresh-btn').addEventListener('click', () => sendPacket(0x02, 0x02, [0]));
+extendedStreamBtn.addEventListener('click', () => {
+    setExtendedStream(!extendedStreamWanted).catch(error => {
+        customFeedback('Extended stream write failed');
+        console.error('Extended stream write failed:', error);
+    });
+});
+document.getElementById('ext-settings-save').addEventListener('click', () => {
+    const sampling = document.getElementById('ext-fast').checked ? 1 : 0;
+    const sound = document.getElementById('ext-sound').checked ? 1 : 0;
+    sendPacket(0x02, 0x04, [sampling, sound], 1);
+});
+for (const [id, p1] of [['ext-diode-typec', 1], ['ext-diode-lightning', 2]]) {
+    document.getElementById(id).addEventListener('click', () => {
+        customFeedback('Starting diode test...');
+        sendPacket(0x02, 0x06, [0], p1);
+    });
+}
+for (const [id, p1] of [['ext-diode-results', 0], ['ext-diode-abort', 3],
+    ['ext-power-mode', 4], ['ext-detect-mode', 5]]) {
+    document.getElementById(id).addEventListener('click', () => sendPacket(0x02, 0x06, [0], p1));
+}
+document.getElementById('ext-page-go').addEventListener('click', () => {
+    sendPacket(0x02, 0x07, [Number(document.getElementById('ext-page').value)], 1);
+});
+document.getElementById('ext-beep').addEventListener('click', () => sendPacket(0x02, 0x07, [0], 2));
 
 // Statistics & History
 let vMax = 0, vMin = 99.0, vSum = 0;
@@ -584,6 +898,7 @@ function resizePlot() {
     }
 }
 window.addEventListener('resize', resizePlot);
+customPanel.addEventListener('toggle', () => requestAnimationFrame(resizePlot));
 // Init on load
 setTimeout(initPlot, 100);
 
@@ -831,13 +1146,16 @@ function stopDurationTicker() {
 }
 
 // Send a packet to the device
-async function sendPacket(model, cmd, payload) {
-    if (!port || !port.writable) return;
-    const cs = payload.reduce((a, b) => a ^ b, 0);
-    const pkt = new Uint8Array([0xDA, payload.length, 0x00, model, cmd, 0x00, 0x00, cs, ...payload]);
-    const writer = port.writable.getWriter();
-    await writer.write(pkt);
-    writer.releaseLock();
+function sendPacket(model, cmd, payload, p1 = 0, p2 = 0) {
+    const pkt = CustomProtocol.buildPacket(model, cmd, payload, p1, p2);
+    const targetPort = port;
+    sendTail = sendTail.catch(() => {}).then(async () => {
+        if (!targetPort || targetPort !== port || !targetPort.writable) return;
+        const writer = targetPort.writable.getWriter();
+        try { await writer.write(pkt); }
+        finally { writer.releaseLock(); }
+    });
+    return sendTail;
 }
 
 connectBtn.addEventListener('click', async () => {
@@ -849,6 +1167,7 @@ connectBtn.addEventListener('click', async () => {
 });
 
 let pauseStartMs = 0;
+let pausedExtendedStream = false;
 
 pauseBtn.addEventListener('click', async () => {
     if (!port) return;
@@ -857,11 +1176,15 @@ pauseBtn.addEventListener('click', async () => {
         // so the chart and CSV continue seamlessly with no gap
         startTimeMs += Date.now() - pauseStartMs;
         await sendPacket(0x04, 0x05, [0x00]);   // stream enable
+        if (pausedExtendedStream && customInfo) await setExtendedStream(true);
+        pausedExtendedStream = false;
         isPaused = false;
         pauseBtn.textContent = 'Pause';
         startDurationTicker();
     } else {
         await sendPacket(0x04, 0x05, [0x01]);   // stream disable
+        pausedExtendedStream = extendedStreamOn || extendedStreamWanted;
+        if (pausedExtendedStream) await setExtendedStream(false);
         isPaused = true;
         pauseStartMs = Date.now();
         pauseBtn.textContent = 'Resume';
@@ -889,6 +1212,7 @@ async function connect() {
         // Request port
         port = await navigator.serial.requestPort();
         await port.open({ baudRate: 115200 });
+        clearCustomState();
 
         // Update UI
         connectBtn.textContent = 'Disconnect';
@@ -954,6 +1278,7 @@ async function disconnect() {
     isPaused = false;
     stopDurationTicker();
 
+    if (extendedStreamOn || extendedStreamWanted) await setExtendedStream(false);
     await sendPacket(0x04, 0x05, [0x01]);   // stream disable
     await new Promise(r => setTimeout(r, 80)); // wait for OS to flush the write buffer
 
@@ -970,17 +1295,111 @@ async function disconnect() {
     statusDot.classList.remove('dot-error');
     statusText.textContent = 'Disconnected';
     statusText.classList.remove('status-error');
+    clearCustomState();
+    customProbeBtn.disabled = true;
+}
+
+function handleFrame(frame) {
+    const { model, cmd, p1, p2, payload } = frame;
+    if (model === 0x04 && cmd === 0x05 && payload.length === 8 && p2 === 0) {
+        const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+        const currentA = view.getUint32(0, false) / 10000;
+        const voltageV = view.getUint32(4, false) / 1000;
+        if (!isPaused) updateData(voltageV, currentA);
+        return;
+    }
+    if (model === 0x01 && cmd === 0x04 && payload.length >= 64 && p2 === 0) {
+        const dec = new TextDecoder();
+        const brand = dec.decode(payload.slice(0, 24)).replace(/\0/g, '').trim();
+        const mdl = dec.decode(payload.slice(24, 48)).replace(/\0/g, '').trim();
+        const hw = dec.decode(payload.slice(48, 56)).replace(/\0/g, '').trim();
+        const fw = dec.decode(payload.slice(56, 64)).replace(/\0/g, '').trim();
+        statusText.title = `${brand} ${mdl}  HW:${hw}  FW:${fw}`;
+        console.log(`[Device] ${brand} ${mdl}  HW:${hw}  FW:${fw}`);
+        return;
+    }
+    if (model !== 0x02) return;
+
+    if (cmd === 0x01) {
+        clearTimeout(probeTimer);
+        if (p2 !== 0) {
+            customProbeBtn.disabled = false;
+            customProbeBtn.textContent = 'Detect Custom';
+            statusText.textContent = 'Connected (stock mode)';
+            return;
+        }
+        const info = CustomProtocol.decodeInfo(payload);
+        if (!info) {
+            customProbeBtn.disabled = false;
+            customProbeBtn.textContent = 'Detect Custom';
+            statusText.textContent = payload.length >= 4 &&
+                String.fromCharCode(...payload.slice(0, 4)) === 'FBL1'
+                ? 'Connected (bootloader)' : 'Connected (stock mode)';
+            return;
+        }
+        customProbeBtn.disabled = true;
+        customProbeBtn.textContent = 'Custom detected';
+        customInfo = info;
+        customPanel.hidden = false;
+        customPanel.open = true;
+        customInfoEl.textContent = `${info.identity || 'Unknown build'} · protocol ${info.protocol}`;
+        statusText.textContent = 'Connected (custom firmware)';
+        customFeedback(`Capabilities: ${info.capabilityNames.join(', ') || 'none'}`);
+        customControlsEnabled(true);
+        if (info.capabilities & 1) sendPacket(0x02, 0x02, [0]);
+        if (info.capabilities & 4) sendPacket(0x02, 0x04, [0], 0);
+        return;
+    }
+    if (!customInfo) return;
+
+    if (p2 === 1) {
+        const accepted = payload.length > 0 && payload[0] === 0x59;
+        if (cmd === 0x03) {
+            const requested = extendedStreamReplies.shift();
+            if (requested !== undefined && accepted) extendedStreamOn = requested;
+            if (!extendedStreamReplies.length) extendedStreamWanted = extendedStreamOn;
+            setExtendedStreamButton();
+        }
+        if (cmd === 0x06) {
+            if (accepted && (p1 === 1 || p1 === 2)) startDiodePolling();
+            if (!accepted || p1 === 3 || p1 === 4) {
+                clearInterval(diodeTimer);
+                diodeTimer = null;
+            }
+            if (accepted && p1 >= 3) sendPacket(0x02, 0x06, [0], 0);
+        }
+        const action = cmd === 0x03 ? 'Extended stream' : cmd === 0x04 ? 'Settings' :
+            cmd === 0x06 ? 'Diode command' : cmd === 0x07 ? 'Device command' : 'Command';
+        customFeedback(`${action}: ${accepted ? 'accepted' : 'rejected'}`);
+        return;
+    }
+    if (p2 !== 0) return;
+    if ((cmd === 0x02 || cmd === 0x05) && (customInfo.capabilities & 1)) {
+        const reading = CustomProtocol.decodeReading(payload);
+        if (reading) updateExtendedReading(reading);
+    } else if (cmd === 0x04 && payload.length === 2) {
+        document.getElementById('ext-fast').checked = !!payload[0];
+        document.getElementById('ext-sound').checked = !!payload[1];
+    } else if (cmd === 0x06 && p1 === 0) {
+        const result = CustomProtocol.decodeDiode(payload);
+        if (result) updateDiodeResults(result);
+    }
 }
 
 async function readLoop() {
     let receiveBuffer = new Uint8Array(0);
+    let connectionLost = false;
 
     while (port.readable && keepReading) {
         reader = port.readable.getReader();
         try {
             while (true) {
                 const { value, done } = await reader.read();
-                if (done) break;
+                if (done) {
+                    connectionLost = keepReading;
+                    keepReading = false;
+                    break;
+                }
 
                 // Append chunk
                 let newBuffer = new Uint8Array(receiveBuffer.length + value.length);
@@ -988,66 +1407,16 @@ async function readLoop() {
                 newBuffer.set(value, receiveBuffer.length);
                 receiveBuffer = newBuffer;
 
-                // Parse Buffer
-                while (receiveBuffer.length >= 8) {
-                    // Sync Magic
-                    if (receiveBuffer[0] !== 0xDA) {
-                        receiveBuffer = receiveBuffer.slice(1);
-                        continue;
-                    }
-
-                    let length = receiveBuffer[1] | (receiveBuffer[2] << 8);
-                    let totalLen = 8 + length;
-
-                    if (receiveBuffer.length < totalLen) {
-                        break; // Wait for full packet
-                    }
-
-                    let packet = receiveBuffer.slice(0, totalLen);
-
-                    // Verify Checksum
-                    let headerCs = packet[7];
-                    let payload = packet.slice(8);
-                    let calcCs = 0;
-                    for (let i = 0; i < payload.length; i++) {
-                        calcCs ^= payload[i];
-                    }
-
-                    if (calcCs === headerCs) {
-                        // Accept packet
-                        receiveBuffer = receiveBuffer.slice(totalLen);
-
-                        let model = packet[3];
-                        let cmd = packet[4];
-
-                        if (model === 0x04 && cmd === 0x05 && length === 8) {
-                            let view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-                            let val1 = view.getUint32(0, false); // Big Endian
-                            let val2 = view.getUint32(4, false); // Big Endian
-
-                            let current_a = val1 / 10000.0;
-                            let voltage_v = val2 / 1000.0;
-
-                            if (!isPaused) updateData(voltage_v, current_a);
-
-                        } else if (model === 0x01 && cmd === 0x04 && length >= 64) {
-                            // Version response — decode and show in status tooltip
-                            const dec = new TextDecoder();
-                            const brand = dec.decode(payload.slice(0, 24)).replace(/\0/g, '').trim();
-                            const mdl = dec.decode(payload.slice(24, 48)).replace(/\0/g, '').trim();
-                            const hw = dec.decode(payload.slice(48, 56)).replace(/\0/g, '').trim();
-                            const fw = dec.decode(payload.slice(56, 64)).replace(/\0/g, '').trim();
-                            statusText.title = `${brand} ${mdl}  HW:${hw}  FW:${fw}`;
-                            console.log(`[Device] ${brand} ${mdl}  HW:${hw}  FW:${fw}`);
-                        }
-                    } else {
-                        // Reject, drop 1 byte to resync
-                        receiveBuffer = receiveBuffer.slice(1);
-                    }
-                }
+                const parsed = CustomProtocol.consumeFrames(receiveBuffer);
+                receiveBuffer = parsed.rest;
+                for (const frame of parsed.frames) handleFrame(frame);
             }
         } catch (error) {
-            console.error('Read error:', error);
+            if (keepReading) {
+                console.error('Read error:', error);
+                connectionLost = true;
+                keepReading = false;
+            }
         } finally {
             reader.releaseLock();
         }
@@ -1056,6 +1425,17 @@ async function readLoop() {
     if (port) {
         await port.close();
         port = null;
+    }
+    if (connectionLost) {
+        stopDurationTicker();
+        connectBtn.textContent = 'Connect Device';
+        pauseBtn.disabled = true;
+        clearBtn.disabled = true;
+        statusDot.classList.remove('connected');
+        statusDot.classList.add('dot-error');
+        statusText.textContent = 'Connection lost';
+        clearCustomState();
+        customProbeBtn.disabled = true;
     }
 }
 
@@ -1323,4 +1703,6 @@ function runSwitchAnnotation() {
 }
 
 document.getElementById('annotate-btn').addEventListener('click', runSwitchAnnotation);
+
+} // Browser-only monitor UI.
 

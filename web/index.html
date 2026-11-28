@@ -34,6 +34,7 @@
                 <button id="csv-btn" class="btn btn-secondary" disabled>Download CSV (0)</button>
                 <button id="clear-btn" class="btn btn-secondary" disabled>Clear</button>
                 <button id="pause-btn" class="btn btn-secondary" disabled>Pause</button>
+                <button id="custom-probe-btn" class="btn btn-secondary" disabled>Detect Custom</button>
                 <button id="connect-btn" class="btn btn-primary">Connect Device</button>
             </div>
         </header>
@@ -79,6 +80,56 @@
                 </div>
             </div>
         </main>
+        <details id="custom-panel" class="custom-panel" hidden>
+            <summary>Custom firmware <span id="custom-info">Detected</span></summary>
+            <div class="custom-content">
+                <p id="custom-feedback" class="custom-feedback" role="status" aria-live="polite"></p>
+                <div class="custom-readings">
+                    <div><span>VBUS</span><strong id="ext-vbus">--</strong></div>
+                    <div><span>IBUS</span><strong id="ext-ibus">--</strong></div>
+                    <div><span>Power</span><strong id="ext-power">--</strong></div>
+                    <div><span>CC1</span><strong id="ext-cc1">--</strong></div>
+                    <div><span>D-</span><strong id="ext-dm">--</strong></div>
+                    <div><span>D+</span><strong id="ext-dp">--</strong></div>
+                    <div><span>CC2</span><strong id="ext-cc2">--</strong></div>
+                    <div><span>Port</span><strong id="ext-detected">--</strong></div>
+                    <div><span>Mode</span><strong id="ext-mode">--</strong></div>
+                </div>
+                <div class="custom-group">
+                    <h3>Readings</h3>
+                    <button id="ext-refresh-btn" class="btn btn-sm">Read now</button>
+                    <button id="ext-stream-btn" class="btn btn-sm">Start extended stream</button>
+                </div>
+                <div class="custom-group">
+                    <h3>Settings</h3>
+                    <label><input type="checkbox" id="ext-fast"> Fast sampling</label>
+                    <label><input type="checkbox" id="ext-sound"> Sound</label>
+                    <button id="ext-settings-save" class="btn btn-sm">Save settings</button>
+                </div>
+                <div class="custom-group">
+                    <h3>Diode test</h3>
+                    <button id="ext-diode-typec" class="btn btn-sm">Test Type-C</button>
+                    <button id="ext-diode-lightning" class="btn btn-sm">Test Lightning</button>
+                    <button id="ext-diode-results" class="btn btn-sm">Read results</button>
+                    <button id="ext-diode-abort" class="btn btn-sm">Abort</button>
+                    <button id="ext-power-mode" class="btn btn-sm">Power mode</button>
+                    <button id="ext-detect-mode" class="btn btn-sm">Detect plugs</button>
+                    <div id="diode-results" class="diode-results" aria-live="polite"></div>
+                </div>
+                <div class="custom-group">
+                    <h3>Device</h3>
+                    <label for="ext-page">Page</label>
+                    <select id="ext-page">
+                        <option value="0">Home</option><option value="1">Type-C map</option>
+                        <option value="2">Lightning map</option><option value="3">Supply</option>
+                        <option value="4">Settings</option><option value="5">Voltage</option>
+                        <option value="6">Current</option><option value="7">Power</option>
+                    </select>
+                    <button id="ext-page-go" class="btn btn-sm">Show page</button>
+                    <button id="ext-beep" class="btn btn-sm">Beep</button>
+                </div>
+            </div>
+        </details>
         <section class="graph-section">
             <div class="graph-container" id="uplot-chart">
             </div>

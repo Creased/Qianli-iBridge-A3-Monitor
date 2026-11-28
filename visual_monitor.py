@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 Qianli iBridge A3 Visual Monitor
-Graphical Interface for live voltage/current visualization.
+Graphical interface for live voltage/current visualization.
 
 Features:
 - Live Digital Display (Green Voltage / Yellow Current)
@@ -25,7 +25,7 @@ class VisualMonitor:
         self.root = root
         self.root.title("Qianli iBridge Monitor")
         self.root.configure(bg='black')
-        self.root.geometry("800x500")
+        self.root.geometry("800x590")
         
         # Connect to Device
         self.client = QianliClient(port)
@@ -36,6 +36,9 @@ class VisualMonitor:
         self.client.request_version()
         time.sleep(0.3)
         self.client.enable_stream()
+        self.custom_probe_at = None
+        self.custom_active = False
+        self.extended = None
 
         
         # Stats Initialization
@@ -61,8 +64,24 @@ class VisualMonitor:
 
     def setup_ui(self):
         """Initialize Tkinter widgets and fonts."""
+        footer = tk.Frame(self.root, bg='#171717')
+        footer.pack(side='bottom', fill='x')
+        self.detect_button = tk.Button(
+            footer, text="Detect Custom Firmware", command=self.detect_custom
+        )
+        self.detect_button.pack(side='left', padx=8, pady=6)
+        self.custom_status = tk.StringVar(value="Stock-compatible monitoring")
+        tk.Label(
+            footer, textvariable=self.custom_status, bg='#171717', fg='white'
+        ).pack(side='left', padx=8)
+        self.custom_values = tk.StringVar(value="")
+        tk.Label(
+            self.root, textvariable=self.custom_values, bg='#171717',
+            fg='#b8d5eb', anchor='w'
+        ).pack(side='bottom', fill='x', padx=8, pady=(0, 5))
+
         # Canvas for drawing graphs and text
-        self.canvas = tk.Canvas(root, bg='black', highlightthickness=0)
+        self.canvas = tk.Canvas(self.root, bg='black', highlightthickness=0)
         self.canvas.pack(fill='both', expand=True)
         self.canvas.bind('<Configure>', self.on_resize)
         
@@ -73,6 +92,14 @@ class VisualMonitor:
         self.font_main = font.Font(family="Consolas", size=90, weight="bold")
         self.font_unit = font.Font(family="Consolas", size=40, weight="normal")
         self.font_stats = font.Font(family="Consolas", size=24, weight="bold")
+
+    def detect_custom(self):
+        """Request the optional extension without changing the stock stream."""
+        if self.custom_active:
+            return
+        self.client.probe_custom()
+        self.custom_probe_at = time.monotonic()
+        self.custom_status.set("Checking for custom firmware...")
 
     def on_resize(self, event):
         """Handle window resize events."""
@@ -90,6 +117,33 @@ class VisualMonitor:
 
     def update_loop(self):
         """Main update loop: fetch data, update stats, redraw GUI."""
+        if self.client.custom_info and not self.custom_active:
+            self.custom_active = True
+            self.custom_probe_at = None
+            self.detect_button.config(state='disabled')
+            self.custom_status.set(
+                f"Custom firmware: {self.client.custom_info['identity']}"
+            )
+            self.client.disable_stream()
+            self.client.enable_custom_stream(period_ms=200)
+            self.client.request_custom_reading()
+        elif (self.custom_probe_at is not None and
+              time.monotonic() - self.custom_probe_at > 2.0):
+            self.custom_probe_at = None
+            self.custom_status.set("No custom response; stock stream remains active")
+
+        extended = self.client.get_latest_extended_reading()
+        if extended is not None:
+            self.extended = extended
+            lines = (
+                f"CC1 {extended['cc1_v']:.3f} V   D- {extended['dm_v']:.3f} V   "
+                f"D+ {extended['dp_v']:.3f} V   CC2 {extended['cc2_v']:.3f} V"
+                if extended['lines_valid'] else "Line voltages unavailable"
+            )
+            self.custom_values.set(
+                f"{lines}   |   Detected: {extended['detected']}"
+            )
+
         v, i, t = self.client.get_latest_reading()
         
         # Update Stats (ignore first reading/startup glitches)
@@ -106,7 +160,7 @@ class VisualMonitor:
         # Redraw Canvas
         self.canvas.delete("all")
         self.draw_graphs()
-        self.draw_text_overlay(v, i)
+        self.draw_text_overlay(v, i, self.extended)
         
         # Schedule next update (50ms = 20 FPS)
         self.root.after(50, self.update_loop)
@@ -141,7 +195,7 @@ class VisualMonitor:
             
             self.canvas.create_line(points_i, fill="white", width=2, smooth=True, tag="graph")
 
-    def draw_text_overlay(self, v, i):
+    def draw_text_overlay(self, v, i, extended=None):
         """Draw digital values and statistics."""
         # Voltage (Top Left)
         self.canvas.create_text(20, 80, text=f"{v:.3f}", font=self.font_main, fill="#00FF00", anchor='w')
@@ -160,13 +214,15 @@ class VisualMonitor:
         self.canvas.create_text(self.width - 20, 210, text=stats_i, font=self.font_stats, fill="#888800", anchor='e')
 
         # Power (Bottom Left)
-        power_w = v * i
+        power_w = extended['power_w'] if extended is not None else v * i
         self.canvas.create_text(20, 380, text=f"{power_w:.3f}", font=self.font_main, fill="#888888", anchor='w')
         self.canvas.create_text(450, 400, text="W", font=self.font_unit, fill="#888888", anchor='w')
 
     def on_close(self):
         """Handle cleanup on exit."""
         print("Closing...")
+        if self.custom_active:
+            self.client.disable_custom_stream()
         self.client.disable_stream()
         self.client.disconnect()
         self.root.destroy()
