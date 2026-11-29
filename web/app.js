@@ -127,7 +127,7 @@ const CustomProtocol = (() => {
 
 if (typeof module !== 'undefined' && module.exports) module.exports = CustomProtocol;
 
-if (typeof document !== 'undefined') {
+if (typeof document !== 'undefined' && document.getElementById('uplot-chart')) {
 // UI Elements
 const connectBtn = document.getElementById('connect-btn');
 const pauseBtn = document.getElementById('pause-btn');
@@ -174,6 +174,53 @@ let isPaused = false;
 let firstPacketReceived = false;
 let sendTail = Promise.resolve();
 
+const obsEnabled = new URLSearchParams(location.search).get('obs') === '1';
+const overlayState = { status: 'disconnected', sample: null, diode: null, hasDiode: null };
+let overlayPending = false;
+let overlaySending = false;
+let overlayExtendedAt = 0;
+
+function publishOverlay(changes) {
+    if (!obsEnabled) return;
+    Object.assign(overlayState, changes);
+    overlayPending = true;
+    if (overlaySending) return;
+    overlaySending = true;
+    queueMicrotask(sendOverlay);
+}
+
+async function sendOverlay() {
+    while (overlayPending) {
+        overlayPending = false;
+        try {
+            await fetch('/api/overlay', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(overlayState),
+                signal: AbortSignal.timeout(1500),
+            });
+        } catch {
+            // The monitor keeps running while the relay is unavailable.
+        }
+    }
+    overlaySending = false;
+}
+
+function clearOverlay() {
+    overlayExtendedAt = 0;
+    publishOverlay({ status: 'disconnected', sample: null, diode: null, hasDiode: null });
+}
+
+function publishOverlaySample(voltageV, currentA, powerW, timestamp) {
+    if (overlayState.status === 'disconnected' || isPaused) return;
+    publishOverlay({ status: 'live', sample: { voltageV, currentA, powerW, timestamp } });
+}
+
+if (obsEnabled) {
+    publishOverlay();
+    setInterval(publishOverlay, 2000);
+}
+
 const customProbeBtn = document.getElementById('custom-probe-btn');
 const customPanel = document.getElementById('custom-panel');
 const customInfoEl = document.getElementById('custom-info');
@@ -211,6 +258,8 @@ function clearCustomState() {
     probeTimer = null;
     diodeTimer = null;
     customInfo = null;
+    overlayExtendedAt = 0;
+    publishOverlay({ diode: null, hasDiode: null });
     extendedStreamOn = false;
     extendedStreamWanted = false;
     extendedStreamReplies = [];
@@ -268,6 +317,7 @@ function updateExtendedReading(reading) {
 }
 
 function updateDiodeResults(result) {
+    if (overlayState.status !== 'disconnected') publishOverlay({ diode: result });
     diodeResultsEl.replaceChildren();
     const title = document.createElement('p');
     title.textContent = `${result.kind} diode test: ${result.state}. Port: ${result.portMode}. Detected: ${result.detected}.`;
@@ -317,6 +367,7 @@ customProbeBtn.addEventListener('click', async () => {
             customProbeBtn.disabled = false;
             customProbeBtn.textContent = 'Detect Custom';
             statusText.textContent = 'Connected (stock mode)';
+            publishOverlay({ hasDiode: false });
         }
     }, 1500);
     try {
@@ -1186,6 +1237,7 @@ pauseBtn.addEventListener('click', async () => {
         pausedExtendedStream = extendedStreamOn || extendedStreamWanted;
         if (pausedExtendedStream) await setExtendedStream(false);
         isPaused = true;
+        publishOverlay({ status: 'waiting' });
         pauseStartMs = Date.now();
         pauseBtn.textContent = 'Resume';
         stopDurationTicker();
@@ -1213,6 +1265,7 @@ async function connect() {
         port = await navigator.serial.requestPort();
         await port.open({ baudRate: 115200 });
         clearCustomState();
+        publishOverlay({ status: 'waiting', sample: null });
 
         // Update UI
         connectBtn.textContent = 'Disconnect';
@@ -1252,6 +1305,7 @@ async function connect() {
         await sendPacket(0x04, 0x05, [0x00]);               // enable stream
 
     } catch (e) {
+        clearOverlay();
         if (e.name === 'NotFoundError') {
             // User cancelled — do nothing
         } else {
@@ -1276,6 +1330,7 @@ async function connect() {
 async function disconnect() {
     keepReading = false;
     isPaused = false;
+    clearOverlay();
     stopDurationTicker();
 
     if (extendedStreamOn || extendedStreamWanted) await setExtendedStream(false);
@@ -1305,7 +1360,15 @@ function handleFrame(frame) {
         const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
         const currentA = view.getUint32(0, false) / 10000;
         const voltageV = view.getUint32(4, false) / 1000;
-        if (!isPaused) updateData(voltageV, currentA);
+        if (!isPaused) {
+            updateData(voltageV, currentA);
+            if (obsEnabled) {
+                const now = Date.now();
+                if (!extendedStreamOn || now - overlayExtendedAt > 500) {
+                    publishOverlaySample(voltageV, currentA, voltageV * currentA, now);
+                }
+            }
+        }
         return;
     }
     if (model === 0x01 && cmd === 0x04 && payload.length >= 64 && p2 === 0) {
@@ -1326,6 +1389,7 @@ function handleFrame(frame) {
             customProbeBtn.disabled = false;
             customProbeBtn.textContent = 'Detect Custom';
             statusText.textContent = 'Connected (stock mode)';
+            publishOverlay({ hasDiode: false });
             return;
         }
         const info = CustomProtocol.decodeInfo(payload);
@@ -1335,19 +1399,22 @@ function handleFrame(frame) {
             statusText.textContent = payload.length >= 4 &&
                 String.fromCharCode(...payload.slice(0, 4)) === 'FBL1'
                 ? 'Connected (bootloader)' : 'Connected (stock mode)';
+            publishOverlay({ hasDiode: false });
             return;
         }
         customProbeBtn.disabled = true;
         customProbeBtn.textContent = 'Custom detected';
         customInfo = info;
+        publishOverlay({ hasDiode: !!(info.capabilities & 2) });
         customPanel.hidden = false;
         customPanel.open = true;
-        customInfoEl.textContent = `${info.identity || 'Unknown build'} · protocol ${info.protocol}`;
+        customInfoEl.textContent = `${info.identity || 'Unknown build'} (protocol ${info.protocol})`;
         statusText.textContent = 'Connected (custom firmware)';
         customFeedback(`Capabilities: ${info.capabilityNames.join(', ') || 'none'}`);
         customControlsEnabled(true);
         if (info.capabilities & 1) sendPacket(0x02, 0x02, [0]);
         if (info.capabilities & 4) sendPacket(0x02, 0x04, [0], 0);
+        if (obsEnabled && (info.capabilities & 2)) sendPacket(0x02, 0x06, [0]);
         return;
     }
     if (!customInfo) return;
@@ -1376,7 +1443,15 @@ function handleFrame(frame) {
     if (p2 !== 0) return;
     if ((cmd === 0x02 || cmd === 0x05) && (customInfo.capabilities & 1)) {
         const reading = CustomProtocol.decodeReading(payload);
-        if (reading) updateExtendedReading(reading);
+        if (reading) {
+            updateExtendedReading(reading);
+            if (obsEnabled && cmd === 0x05 && extendedStreamOn) {
+                overlayExtendedAt = reading.vbusValid ? Date.now() : 0;
+                if (reading.vbusValid) {
+                    publishOverlaySample(reading.vbusV, reading.ibusA, reading.powerW, overlayExtendedAt);
+                }
+            }
+        }
     } else if (cmd === 0x04 && payload.length === 2) {
         document.getElementById('ext-fast').checked = !!payload[0];
         document.getElementById('ext-sound').checked = !!payload[1];
@@ -1422,6 +1497,7 @@ async function readLoop() {
         }
     }
 
+    if (connectionLost) clearOverlay();
     if (port) {
         await port.close();
         port = null;

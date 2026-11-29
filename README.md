@@ -1,50 +1,58 @@
 # Qianli iBridge A3 PC Monitor
 
-A reverse-engineered Python client, graphical desktop application, and web-based visualization tool for the Qianli iBridge A3 USB Tester (Tail-YCS).
+View and log live voltage, current, and power from the Qianli iBridge A3 USB tester (Tail-YCS).
 
-## Overview
-The Qianli iBridge A3 lacks native PC connectivity out of the box. This project reverse-engineers the serial protocol over USB to enable real-time tracking, logging, and visualization of voltage and current data.
+[Launch the Web Monitor](https://creased.github.io/Qianli-iBridge-A3-Monitor/web/)
 
-### 1. Web Monitor (Web Serial)
-The quickest way to get started. A lightweight web interface that connects to the tester through Web Serial.
+See screenshots of the [web monitor](demo_web.png) and [desktop monitor](demo.png).
 
-**[Launch the Web Monitor](https://creased.github.io/Qianli-iBridge-A3-Monitor/web/)**
+The web monitor and standalone overlays require a browser with Web Serial support.
 
-*Note: Requires a browser with Web Serial support.*
+## Stream overlays
 
-![Web Monitor Demo](demo_web.png)
+Open the [power overlay](https://creased.github.io/Qianli-iBridge-A3-Monitor/web/overlay.html), [pin readings overlay](https://creased.github.io/Qianli-iBridge-A3-Monitor/web/overlay.html?view=pins), or [combined overlay](https://creased.github.io/Qianli-iBridge-A3-Monitor/web/overlay.html?view=both).
 
-### 2. Desktop Visual Monitor
-A Python-based desktop application providing a digital multimeter-style GUI and a scrolling history graph.
+### Screenshots
 
-![Desktop Monitor Demo](demo.png)
+The overlays are shown with simulated readings.
 
-### 3. Python API
-A simple, reusable `QianliClient` class that allows developers to integrate real-time readings into their own automation or testing scripts.
+| | |
+|:---:|:---:|
+| <img src="docs/overlays/power.png" alt="Voltage, current, and power meters with a live graph" width="340"><br>Power | <img src="docs/overlays/pins.png" alt="USB-C diode readings in A and B rows" width="340"><br>USB-C pin readings |
 
----
+[Combined screenshot](docs/overlays/combined.png)
 
-## Installation (Desktop & API)
+### OBS setup
 
-1. Ensure Python 3.x is installed.
-2. Install the required dependencies:
-   ```bash
-   pip install pyserial
-   ```
+1. Run `python serve_overlay.py` and open the [local Web Monitor](http://127.0.0.1:8765/?obs=1) in a Web Serial browser. Connect the tester and keep the tab open.
+2. Add a **Browser** source in OBS. Leave **Local file** unchecked, copy the link for your view into the URL field, and set the width and height.
 
-The desktop GUI also needs Tkinter available in the Python installation.
+| Browser source URL | Width × height |
+| --- | --- |
+| [Power](http://127.0.0.1:8765/overlay.html?obs=1) | 480 × 260 |
+| [Pin readings](http://127.0.0.1:8765/overlay.html?obs=1&view=pins) | 480 × 500 |
+| [Combined](http://127.0.0.1:8765/overlay.html?obs=1&view=both) | 520 × 600 |
 
-## Usage
+Use 800 × 400 for a side-by-side combined view. Append `&graph=0` to hide the chart. If the port is in use, run `python serve_overlay.py --port 8766` and update the URLs.
 
-### Desktop GUI
-Launch the visual monitor by passing your device's COM port as an argument:
+Power works with stock and custom firmware. For pin readings, choose **Detect Custom** and run a USB-C or Lightning diode test in the Web Monitor. Each USB-C VBUS contact displays the same reading.
+
+## Desktop and Python
+
+Install the serial dependency with `python -m pip install pyserial`.
+
+### Desktop monitor
+
+The desktop monitor shows live measurements and a scrolling history graph. It requires Tkinter.
+
 ```bash
-python visual_monitor.py COMx
+python visual_monitor.py COM5
 ```
-*(Replace `COMx` with your specific serial port, e.g., `COM5` on Windows or `/dev/ttyUSB0` on Linux).*
 
-### Python Implementation
-To use the underlying library directly within your own scripts:
+Replace `COM5` with your serial port, such as `/dev/ttyUSB0` on Linux.
+
+### Python API
+
 ```python
 from QianliClient import QianliClient
 
